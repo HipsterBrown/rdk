@@ -16,9 +16,13 @@ import (
 	"go.viam.com/test"
 	"go.viam.com/utils/protoutils"
 	"go.viam.com/utils/rpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"go.viam.com/rdk/components/arm"
 	fakearm "go.viam.com/rdk/components/arm/fake"
+	"go.viam.com/rdk/components/jointgroup"
+	fakejointgroup "go.viam.com/rdk/components/jointgroup/fake"
 	_ "go.viam.com/rdk/components/register"
 	"go.viam.com/rdk/config"
 	viamgrpc "go.viam.com/rdk/grpc"
@@ -1063,4 +1067,91 @@ func TestConfigValidateStreamDiagnosticsMetadataKeysToUseAsFileTags(t *testing.T
 
 	_, _, err = (&Config{StreamDiagnosticsFilePath: "/tmp/x", StreamDiagnosticsMetadataKeysToUseAsFileTags: []string{"pass-id"}}).Validate("")
 	test.That(t, err, test.ShouldBeNil)
+}
+
+// TestFrozenFramesExtra checks that extra["frozen_frames"] holds a joint group still while the arm
+// mounted on it plans.
+func TestFrozenFramesExtra(t *testing.T) {
+	ctx := context.Background()
+	logger := logging.NewTestLogger(t)
+
+	cfg := &config.Config{
+		Components: []resource.Config{
+			{
+				Name:                "waist",
+				API:                 jointgroup.API,
+				Model:               fakejointgroup.Model,
+				ConvertedAttributes: &fakejointgroup.Config{},
+				Frame:               &referenceframe.LinkConfig{Parent: referenceframe.World},
+			},
+			{
+				Name:                "arm1",
+				API:                 arm.API,
+				Model:               fakearm.Model,
+				ConvertedAttributes: &fakearm.Config{ArmModel: "ur5e"},
+				Frame:               &referenceframe.LinkConfig{Parent: "waist"},
+			},
+		},
+		Services: []resource.Config{{
+			Name:                "builtin",
+			API:                 motion.API,
+			Model:               resource.DefaultServiceModel,
+			DependsOn:           []string{framesystem.InternalServiceName.String()},
+			ConvertedAttributes: &Config{},
+		}},
+	}
+	myRobot, err := robotimpl.New(ctx, cfg, nil, logger)
+	test.That(t, err, test.ShouldBeNil)
+	defer myRobot.Close(ctx)
+
+	ms, err := motion.FromProvider(myRobot, "builtin")
+	test.That(t, err, test.ShouldBeNil)
+	waist, err := jointgroup.FromProvider(myRobot, "waist")
+	test.That(t, err, test.ShouldBeNil)
+	arm1, err := arm.FromProvider(myRobot, "arm1")
+	test.That(t, err, test.ShouldBeNil)
+
+	// Turn the waist off zero, then find a goal the arm reaches with the waist where it is.
+	waistStart := []referenceframe.Input{0.5}
+	test.That(t, waist.MoveToJointPositions(ctx, waistStart, nil, nil), test.ShouldBeNil)
+	test.That(t, arm1.MoveToJointPositions(ctx, []referenceframe.Input{0.3, 0, -0.4, 0.3, 0.2, 0.1}, nil), test.ShouldBeNil)
+	goal, err := ms.GetPose(ctx, "arm1", referenceframe.World, nil, nil)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, arm1.MoveToJointPositions(ctx, make([]referenceframe.Input, 6), nil), test.ShouldBeNil)
+
+	doPlan := func(frozen interface{}) (motionplan.Trajectory, error) {
+		resp, err := ms.DoCommand(ctx, map[string]interface{}{motion.DoPlan: motion.MoveReq{
+			ComponentName: "arm1",
+			Destination:   goal,
+			Extra:         map[string]interface{}{"frozen_frames": frozen},
+		}})
+		if err != nil {
+			return nil, err
+		}
+		trajectory, ok := resp[motion.DoPlan].(motionplan.Trajectory)
+		test.That(t, ok, test.ShouldBeTrue)
+		return trajectory, nil
+	}
+
+	t.Run("a frozen group keeps its start inputs at every step", func(t *testing.T) {
+		trajectory, err := doPlan([]interface{}{"waist"})
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, len(trajectory), test.ShouldBeGreaterThan, 1)
+		for _, step := range trajectory {
+			test.That(t, step["waist"], test.ShouldResemble, waistStart)
+		}
+	})
+
+	t.Run("the names reach the planner", func(t *testing.T) {
+		_, err := doPlan([]interface{}{"nope"})
+		test.That(t, err, test.ShouldNotBeNil)
+		test.That(t, err.Error(), test.ShouldContainSubstring, `cannot freeze frame "nope"`)
+	})
+
+	t.Run("anything but a list of names is InvalidArgument", func(t *testing.T) {
+		for _, bad := range []interface{}{"waist", []interface{}{"waist", 3.0}} {
+			_, err := doPlan(bad)
+			test.That(t, status.Code(err), test.ShouldEqual, codes.InvalidArgument)
+		}
+	})
 }

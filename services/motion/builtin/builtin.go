@@ -17,6 +17,8 @@ import (
 	"github.com/pkg/errors"
 	pb "go.viam.com/api/service/motion/v1"
 	"go.viam.com/utils/trace"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/structpb"
 
@@ -159,6 +161,34 @@ func (c *Config) applyCableConstraintDefaults(
 		return errors.New("max_cable_twist_degs has to be positive")
 	}
 	return nil
+}
+
+// withFrozenFrames returns constraints plus a FrozenFrameConstraint for each frame named in
+// extra["frozen_frames"], a list of frame names. Each named frame is held at its start inputs for the
+// whole plan. constraints itself is left unchanged, and is returned as-is when the extra is absent.
+func withFrozenFrames(constraints *motionplan.Constraints, extra map[string]interface{}) (*motionplan.Constraints, error) {
+	raw, ok := extra["frozen_frames"]
+	if !ok {
+		return constraints, nil
+	}
+	names, ok := raw.([]interface{})
+	if !ok {
+		return nil, status.Errorf(codes.InvalidArgument, "extra frozen_frames must be a list of frame names, got %T", raw)
+	}
+	out := motionplan.NewEmptyConstraints()
+	if constraints != nil {
+		c := *constraints
+		c.FrozenFrameConstraint = slices.Clone(constraints.FrozenFrameConstraint)
+		out = &c
+	}
+	for _, n := range names {
+		name, ok := n.(string)
+		if !ok {
+			return nil, status.Errorf(codes.InvalidArgument, "extra frozen_frames must be a list of frame names, got %v (%T)", n, n)
+		}
+		out.AddFrozenFrameConstraint(motionplan.FrozenFrameConstraint{Frame: name})
+	}
+	return out, nil
 }
 
 // armsCarryingCameras returns, sorted, the arms that have a camera mounted somewhere
@@ -649,12 +679,16 @@ func (ms *builtIn) plan(
 		return nil, nil, err
 	}
 
+	constraints, err := withFrozenFrames(req.Constraints, req.Extra)
+	if err != nil {
+		return nil, nil, err
+	}
 	planRequest := &armplanning.PlanRequest{
 		FrameSystem:           frameSys,
 		Goals:                 worldWaypoints,
 		StartState:            startState,
 		ObstaclesInWorldFrame: obstaclesInWorldFrame,
-		Constraints:           req.Constraints,
+		Constraints:           constraints,
 		PlannerOptions:        planOpts,
 	}
 

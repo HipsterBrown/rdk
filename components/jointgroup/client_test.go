@@ -11,6 +11,8 @@ import (
 	pb "go.viam.com/api/component/jointgroup/v1"
 	"go.viam.com/test"
 	"go.viam.com/utils/rpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"go.viam.com/rdk/components/jointgroup"
 	"go.viam.com/rdk/components/jointgroup/fake"
@@ -19,7 +21,6 @@ import (
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/testutils"
-	"go.viam.com/rdk/utils"
 )
 
 // panSlideJSON is a pan joint (revolute, degrees on the wire) then a slide (prismatic, mm on the wire).
@@ -125,10 +126,10 @@ func TestClient(t *testing.T) {
 
 	t.Run("move options round trip", func(t *testing.T) {
 		opts := jointgroup.MoveOptions{
-			MaxVelRads:       1,
-			MaxAccRads:       2,
-			MaxVelRadsJoints: []float64{utils.DegToRad(10), utils.DegToRad(20)},
-			MaxAccRadsJoints: []float64{utils.DegToRad(40), utils.DegToRad(50)},
+			MaxVelDegsPerSec:        1,
+			MaxAccDegsPerSec2:       2,
+			MaxVelDegsPerSecJoints:  []float64{10, 20},
+			MaxAccDegsPerSec2Joints: []float64{40, 50},
 		}
 		err := client.MoveThroughJointPositions(ctx, [][]referenceframe.Input{{0, 0}}, &opts, nil)
 		test.That(t, err, test.ShouldBeNil)
@@ -167,34 +168,32 @@ func TestClient(t *testing.T) {
 		test.That(t, err, test.ShouldBeNil)
 		_, err = stream.Recv()
 		test.That(t, err, test.ShouldNotBeNil)
-		test.That(t, err.Error(), test.ShouldContainSubstring, "Unimplemented")
+		test.That(t, status.Code(err), test.ShouldEqual, codes.Unimplemented)
 	})
 }
 
-// TestMoveOptionsProtobuf checks the MoveOptions conversion both ways: radians in Go, degrees on the
-// wire, nil kept as nil.
+// TestMoveOptionsProtobuf checks MoveOptions copies to and from the wire unchanged, and that unset
+// values stay unset.
 func TestMoveOptionsProtobuf(t *testing.T) {
 	opts := jointgroup.MoveOptions{
-		MaxVelRads:       utils.DegToRad(90),
-		MaxAccRads:       utils.DegToRad(180),
-		MaxVelRadsJoints: []float64{utils.DegToRad(10), utils.DegToRad(20)},
-		MaxAccRadsJoints: []float64{utils.DegToRad(40), utils.DegToRad(50)},
+		MaxVelDegsPerSec:        90,
+		MaxAccDegsPerSec2:       180,
+		MaxVelDegsPerSecJoints:  []float64{10, 20},
+		MaxAccDegsPerSec2Joints: []float64{40, 50},
 	}
 	wire := opts.ToProtobuf()
-	test.That(t, wire.GetMaxVelDegsPerSec(), test.ShouldAlmostEqual, 90)
-	test.That(t, wire.GetMaxAccDegsPerSec2(), test.ShouldAlmostEqual, 180)
-	test.That(t, wire.GetMaxVelDegsPerSecJoints()[1], test.ShouldAlmostEqual, 20)
-	test.That(t, wire.GetMaxAccDegsPerSec2Joints()[0], test.ShouldAlmostEqual, 40)
+	test.That(t, wire.GetMaxVelDegsPerSec(), test.ShouldEqual, 90)
+	test.That(t, wire.GetMaxAccDegsPerSec2(), test.ShouldEqual, 180)
+	test.That(t, wire.GetMaxVelDegsPerSecJoints()[1], test.ShouldEqual, 20)
+	test.That(t, wire.GetMaxAccDegsPerSec2Joints()[0], test.ShouldEqual, 40)
+	test.That(t, *jointgroup.MoveOptionsFromProtobuf(wire), test.ShouldResemble, opts)
 
-	back := jointgroup.MoveOptionsFromProtobuf(wire)
-	test.That(t, back.MaxVelRads, test.ShouldAlmostEqual, opts.MaxVelRads)
-	test.That(t, back.MaxAccRads, test.ShouldAlmostEqual, opts.MaxAccRads)
-	test.That(t, back.MaxVelRadsJoints, test.ShouldHaveLength, 2)
-	test.That(t, back.MaxVelRadsJoints[1], test.ShouldAlmostEqual, opts.MaxVelRadsJoints[1])
-	test.That(t, back.MaxAccRadsJoints[0], test.ShouldAlmostEqual, opts.MaxAccRadsJoints[0])
+	// Only per-joint lists: the scalars stay unset on the wire.
+	perJoint := (&jointgroup.MoveOptions{MaxVelDegsPerSecJoints: []float64{1, 2}}).ToProtobuf()
+	test.That(t, perJoint.MaxVelDegsPerSec, test.ShouldBeNil)
+	test.That(t, perJoint.MaxAccDegsPerSec2, test.ShouldBeNil)
+	test.That(t, perJoint.MaxAccDegsPerSec2Joints, test.ShouldBeNil)
 
-	// Unset per-joint lists stay unset, and nil stays nil both ways.
-	test.That(t, (&jointgroup.MoveOptions{MaxVelRads: 1}).ToProtobuf().MaxVelDegsPerSecJoints, test.ShouldBeNil)
 	var none *jointgroup.MoveOptions
 	test.That(t, none.ToProtobuf(), test.ShouldBeNil)
 	test.That(t, jointgroup.MoveOptionsFromProtobuf(nil), test.ShouldBeNil)

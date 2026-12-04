@@ -13,7 +13,6 @@ import (
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/robot/framesystem"
-	"go.viam.com/rdk/utils"
 )
 
 func init() {
@@ -87,19 +86,24 @@ func positionsFromInputs(m referenceframe.Model, inputs []referenceframe.Input) 
 }
 
 // MoveOptions sets limits for a joint group motion. It mirrors arm's MoveOptions without the TCP speed
-// limit, which the joint group proto does not have. Like arm's, it holds radians and converts every
-// value as degrees on the wire, prismatic joints included.
+// limit, which the joint group proto does not have. Values are in wire units, not converted: a group can
+// mix revolute and prismatic joints, so no single scalar could be in radians. Zero means unset.
 type MoveOptions struct {
-	// MaxVelRads and MaxAccRads cap every joint. Zero means unset.
-	MaxVelRads, MaxAccRads float64
-	// MaxVelRadsJoints contains per-joint maximum velocity in radians per second.
-	MaxVelRadsJoints []float64
-	// MaxAccRadsJoints contains per-joint maximum acceleration in radians per second squared.
-	MaxAccRadsJoints []float64
+	// MaxVelDegsPerSec caps every joint's velocity: degrees per second for revolute joints,
+	// mm per second for prismatic, as on the wire.
+	MaxVelDegsPerSec float64
+	// MaxAccDegsPerSec2 caps every joint's acceleration: degrees per second squared for revolute joints,
+	// mm per second squared for prismatic, as on the wire.
+	MaxAccDegsPerSec2 float64
+	// MaxVelDegsPerSecJoints is the per-joint maximum velocity: degrees per second for revolute joints,
+	// mm per second for prismatic, as on the wire.
+	MaxVelDegsPerSecJoints []float64
+	// MaxAccDegsPerSec2Joints is the per-joint maximum acceleration: degrees per second squared for
+	// revolute joints, mm per second squared for prismatic, as on the wire.
+	MaxAccDegsPerSec2Joints []float64
 }
 
-// MoveOptionsFromProtobuf converts a pb.MoveOptions (degrees) to a MoveOptions (radians). It returns
-// nil for nil.
+// MoveOptionsFromProtobuf copies a pb.MoveOptions into a MoveOptions. It returns nil for nil.
 func MoveOptionsFromProtobuf(protobuf *pb.MoveOptions) *MoveOptions {
 	if protobuf == nil {
 		return nil
@@ -107,49 +111,28 @@ func MoveOptionsFromProtobuf(protobuf *pb.MoveOptions) *MoveOptions {
 	// The proto says the scalars are ignored when the per-joint lists are set. This layer only
 	// translates; enforcing that is up to the implementation, as for arm.
 	return &MoveOptions{
-		MaxVelRads:       utils.DegToRad(protobuf.GetMaxVelDegsPerSec()),
-		MaxAccRads:       utils.DegToRad(protobuf.GetMaxAccDegsPerSec2()),
-		MaxVelRadsJoints: degsToRads(protobuf.MaxVelDegsPerSecJoints),
-		MaxAccRadsJoints: degsToRads(protobuf.MaxAccDegsPerSec2Joints),
+		MaxVelDegsPerSec:        protobuf.GetMaxVelDegsPerSec(),
+		MaxAccDegsPerSec2:       protobuf.GetMaxAccDegsPerSec2(),
+		MaxVelDegsPerSecJoints:  protobuf.MaxVelDegsPerSecJoints,
+		MaxAccDegsPerSec2Joints: protobuf.MaxAccDegsPerSec2Joints,
 	}
 }
 
-// ToProtobuf converts a MoveOptions (radians) to a pb.MoveOptions (degrees). It returns nil for a nil
-// receiver, so callers can pass optional options straight through.
+// ToProtobuf copies a MoveOptions into a pb.MoveOptions. Zero scalars stay unset. It returns nil for a
+// nil receiver, so callers can pass optional options straight through.
 func (opts *MoveOptions) ToProtobuf() *pb.MoveOptions {
 	if opts == nil {
 		return nil
 	}
-	vel := utils.RadToDeg(opts.MaxVelRads)
-	acc := utils.RadToDeg(opts.MaxAccRads)
-	return &pb.MoveOptions{
-		MaxVelDegsPerSec:        &vel,
-		MaxAccDegsPerSec2:       &acc,
-		MaxVelDegsPerSecJoints:  radsToDegs(opts.MaxVelRadsJoints),
-		MaxAccDegsPerSec2Joints: radsToDegs(opts.MaxAccRadsJoints),
+	out := &pb.MoveOptions{
+		MaxVelDegsPerSecJoints:  opts.MaxVelDegsPerSecJoints,
+		MaxAccDegsPerSec2Joints: opts.MaxAccDegsPerSec2Joints,
 	}
-}
-
-// degsToRads converts each value; an empty list stays nil, as in arm's MoveOptionsFromProtobuf.
-func degsToRads(degs []float64) []float64 {
-	if len(degs) == 0 {
-		return nil
+	if opts.MaxVelDegsPerSec != 0 {
+		out.MaxVelDegsPerSec = &opts.MaxVelDegsPerSec
 	}
-	out := make([]float64, len(degs))
-	for i, d := range degs {
-		out[i] = utils.DegToRad(d)
-	}
-	return out
-}
-
-// radsToDegs converts each value; an empty list stays nil, as in arm's ToProtobuf.
-func radsToDegs(rads []float64) []float64 {
-	if len(rads) == 0 {
-		return nil
-	}
-	out := make([]float64, len(rads))
-	for i, r := range rads {
-		out[i] = utils.RadToDeg(r)
+	if opts.MaxAccDegsPerSec2 != 0 {
+		out.MaxAccDegsPerSec2 = &opts.MaxAccDegsPerSec2
 	}
 	return out
 }

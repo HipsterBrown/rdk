@@ -77,6 +77,7 @@ func (c *client) JointPositions(ctx context.Context, extra map[string]interface{
 	return inputsFromPositions(c.kinematicsOrWarn(ctx), resp.GetPositions())
 }
 
+// prototype: unlike arm, the client does not check joint limits before moving.
 func (c *client) MoveToJointPositions(
 	ctx context.Context, positions []referenceframe.Input, options *MoveOptions, extra map[string]interface{},
 ) error {

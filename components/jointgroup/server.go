@@ -6,6 +6,7 @@ import (
 	commonpb "go.viam.com/api/common/v1"
 	pb "go.viam.com/api/component/jointgroup/v1"
 
+	rdkgrpc "go.viam.com/rdk/grpc"
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/operation"
 	"go.viam.com/rdk/protoutils"
@@ -148,8 +149,19 @@ func (s *serviceServer) Get3DModels(ctx context.Context, req *commonpb.Get3DMode
 		return nil, err
 	}
 	models, err := jg.Get3DModels(ctx, req.Extra.AsMap())
-	if err != nil {
+	if err != nil && !rdkgrpc.IsUnimplementedError(err) {
 		return nil, err
+	}
+	if len(models) == 0 {
+		// a group with no table of its own serves the visual meshes its model carries
+		if model, kerr := jg.Kinematics(ctx); kerr == nil {
+			if fromModel := referenceframe.VisualMeshes(model); len(fromModel) > 0 {
+				return &commonpb.Get3DModelsResponse{Models: fromModel}, nil
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	return &commonpb.Get3DModelsResponse{Models: models}, nil
 }

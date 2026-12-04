@@ -18,6 +18,8 @@ import (
 	"go.viam.com/rdk/components/generic/obstacle"
 	"go.viam.com/rdk/components/gripper"
 	fakegripper "go.viam.com/rdk/components/gripper/fake"
+	"go.viam.com/rdk/components/jointgroup"
+	fakejointgroup "go.viam.com/rdk/components/jointgroup/fake"
 	"go.viam.com/rdk/config"
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/referenceframe"
@@ -665,5 +667,60 @@ func TestObstacleModelInFrameSystem(t *testing.T) {
 		test.That(t, err, test.ShouldBeNil)
 		//nolint:staticcheck // SA1019: Kinematics stays until clients read KinematicModel.
 		test.That(t, pbPart.Kinematics.AsMap()["links"], test.ShouldHaveLength, 2)
+	}
+}
+
+// TestJointGroupInFrameSystem checks that a joint group joins the frame system through its
+// InputEnabled interface, so a frame on it follows its joints, and that an unavailable group is left
+// out rather than given a rigid frame.
+func TestJointGroupInFrameSystem(t *testing.T) {
+	ctx := context.Background()
+	logger := logging.NewTestLogger(t)
+
+	cfg := &config.Config{Components: []resource.Config{
+		{
+			// arm's fake kinematics: one joint about z, at (500, 0, 300).
+			Name:                "pan",
+			API:                 jointgroup.API,
+			Model:               fakejointgroup.Model,
+			ConvertedAttributes: &fakejointgroup.Config{},
+			Frame:               &referenceframe.LinkConfig{Parent: referenceframe.World},
+		},
+		{
+			Name:                "cam",
+			API:                 camera.API,
+			Model:               fakecamera.Model,
+			ConvertedAttributes: &fakecamera.Config{},
+			Frame:               &referenceframe.LinkConfig{Parent: "pan", Translation: r3.Vector{X: 100}},
+		},
+		{
+			Name:                "broken",
+			API:                 jointgroup.API,
+			Model:               fakejointgroup.Model,
+			ConvertedAttributes: &fakejointgroup.Config{ModelFilePath: "/does/not/exist.json"},
+			Frame:               &referenceframe.LinkConfig{Parent: referenceframe.World},
+		},
+	}}
+	robot := setupLocalRobot(t, ctx, cfg, logger.Sublogger("robot"))
+	fss, err := framesystem.FromProvider(robot)
+	test.That(t, err, test.ShouldBeNil)
+
+	camPoint := func() r3.Vector {
+		t.Helper()
+		p, err := fss.GetPose(ctx, "cam", referenceframe.World, nil, nil)
+		test.That(t, err, test.ShouldBeNil)
+		return p.Pose().Point()
+	}
+	test.That(t, spatialmath.R3VectorAlmostEqual(camPoint(), r3.Vector{X: 600, Y: 0, Z: 300}, 1e-6), test.ShouldBeTrue)
+
+	pan, err := jointgroup.FromProvider(robot, "pan")
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, pan.MoveToJointPositions(ctx, []referenceframe.Input{math.Pi / 2}, nil, nil), test.ShouldBeNil)
+	test.That(t, spatialmath.R3VectorAlmostEqual(camPoint(), r3.Vector{X: 500, Y: 100, Z: 300}, 1e-6), test.ShouldBeTrue)
+
+	fsCfg, err := robot.FrameSystemConfig(ctx)
+	test.That(t, err, test.ShouldBeNil)
+	for _, part := range fsCfg.Parts {
+		test.That(t, part.FrameConfig.Name(), test.ShouldNotEqual, "broken")
 	}
 }

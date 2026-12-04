@@ -40,6 +40,7 @@ import (
 	"go.viam.com/rdk/components/arm"
 	"go.viam.com/rdk/components/gantry"
 	"go.viam.com/rdk/components/gripper"
+	"go.viam.com/rdk/components/jointgroup"
 	"go.viam.com/rdk/components/sensor"
 	"go.viam.com/rdk/config"
 	"go.viam.com/rdk/ftdc"
@@ -1413,9 +1414,10 @@ func (r *localRobot) FrameSystemConfig(ctx context.Context) (*framesystem.Config
 }
 
 // isKinematicSubtype reports whether an API subtype is one with multiple degrees of freedom that the
-// frame system represents with a kinematics model (arm, gantry, gripper).
+// frame system represents with a kinematics model (arm, gantry, gripper, joint group).
 func isKinematicSubtype(subtype string) bool {
-	return subtype == arm.SubtypeName || subtype == gantry.SubtypeName || subtype == gripper.SubtypeName
+	return subtype == arm.SubtypeName || subtype == gantry.SubtypeName || subtype == gripper.SubtypeName ||
+		subtype == jointgroup.SubtypeName
 }
 
 // modelMayBeKinematic reports whether any API the config is served under is a kinematic subtype.

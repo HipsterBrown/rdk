@@ -15,6 +15,7 @@ import (
 	_ "go.viam.com/rdk/components/generic"
 	_ "go.viam.com/rdk/components/gripper"
 	_ "go.viam.com/rdk/components/input"
+	_ "go.viam.com/rdk/components/jointgroup"
 	_ "go.viam.com/rdk/components/motor"
 	_ "go.viam.com/rdk/components/movementsensor"
 	_ "go.viam.com/rdk/components/posetracker"

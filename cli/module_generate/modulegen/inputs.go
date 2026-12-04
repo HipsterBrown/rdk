@@ -79,6 +79,7 @@ var ExcludedResources = []string{
 	"discovery service",
 	"video service",
 	"base_remote_control service",
+	"joint_group component",
 }
 
 // GoModuleTmpl contains necessary information to fill out the go method stubs.

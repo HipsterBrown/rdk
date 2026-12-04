@@ -1148,10 +1148,43 @@ func TestFrozenFramesExtra(t *testing.T) {
 		test.That(t, err.Error(), test.ShouldContainSubstring, `cannot freeze frame "nope"`)
 	})
 
+	t.Run("execution does not command a frozen frame", func(t *testing.T) {
+		// Count GoToInputs per component, as the builtin executes the plan.
+		counts := map[string]int{}
+		components := ms.(*builtIn).components
+		for _, name := range []string{"waist", "arm1"} {
+			components[name] = &goToCounter{Resource: components[name], InputEnabled: components[name].(framesystem.InputEnabled), counts: counts}
+		}
+		// The waist is mid-swing at plan start; arm1 has to move to reach the goal.
+		moved, err := ms.Move(ctx, motion.MoveReq{
+			ComponentName: "arm1",
+			Destination:   goal,
+			Extra:         map[string]interface{}{"frozen_frames": []interface{}{"waist"}},
+		})
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, moved, test.ShouldBeTrue)
+		test.That(t, counts["waist"], test.ShouldEqual, 0)
+		test.That(t, counts["arm1"], test.ShouldBeGreaterThan, 0)
+	})
+
 	t.Run("anything but a list of names is InvalidArgument", func(t *testing.T) {
 		for _, bad := range []interface{}{"waist", []interface{}{"waist", 3.0}} {
 			_, err := doPlan(bad)
 			test.That(t, status.Code(err), test.ShouldEqual, codes.InvalidArgument)
 		}
 	})
+}
+
+// goToCounter counts the GoToInputs calls made on the resource it wraps.
+type goToCounter struct {
+	resource.Resource
+	framesystem.InputEnabled
+	counts map[string]int
+}
+
+func (g *goToCounter) Name() resource.Name { return g.Resource.Name() }
+
+func (g *goToCounter) GoToInputs(ctx context.Context, steps ...[]referenceframe.Input) error {
+	g.counts[g.Resource.Name().Name]++
+	return g.InputEnabled.GoToInputs(ctx, steps...)
 }

@@ -163,17 +163,35 @@ func (c *Config) applyCableConstraintDefaults(
 	return nil
 }
 
-// withFrozenFrames returns constraints plus a FrozenFrameConstraint for each frame named in
-// extra["frozen_frames"], a list of frame names. Each named frame is held at its start inputs for the
-// whole plan. constraints itself is left unchanged, and is returned as-is when the extra is absent.
-func withFrozenFrames(constraints *motionplan.Constraints, extra map[string]interface{}) (*motionplan.Constraints, error) {
+// frozenFrameNames returns the frame names in extra["frozen_frames"], a list of frame names, or nil
+// when the extra is absent.
+func frozenFrameNames(extra map[string]interface{}) ([]string, error) {
 	raw, ok := extra["frozen_frames"]
 	if !ok {
-		return constraints, nil
+		return nil, nil
 	}
-	names, ok := raw.([]interface{})
+	list, ok := raw.([]interface{})
 	if !ok {
 		return nil, status.Errorf(codes.InvalidArgument, "extra frozen_frames must be a list of frame names, got %T", raw)
+	}
+	names := make([]string, 0, len(list))
+	for _, n := range list {
+		name, ok := n.(string)
+		if !ok {
+			return nil, status.Errorf(codes.InvalidArgument, "extra frozen_frames must be a list of frame names, got %v (%T)", n, n)
+		}
+		names = append(names, name)
+	}
+	return names, nil
+}
+
+// withFrozenFrames returns constraints plus a FrozenFrameConstraint for each frame named in
+// extra["frozen_frames"]. Each named frame is held at its start inputs for the whole plan.
+// constraints itself is left unchanged, and is returned as-is when the extra is absent.
+func withFrozenFrames(constraints *motionplan.Constraints, extra map[string]interface{}) (*motionplan.Constraints, error) {
+	names, err := frozenFrameNames(extra)
+	if err != nil || names == nil {
+		return constraints, err
 	}
 	out := motionplan.NewEmptyConstraints()
 	if constraints != nil {
@@ -181,11 +199,7 @@ func withFrozenFrames(constraints *motionplan.Constraints, extra map[string]inte
 		c.FrozenFrameConstraint = slices.Clone(constraints.FrozenFrameConstraint)
 		out = &c
 	}
-	for _, n := range names {
-		name, ok := n.(string)
-		if !ok {
-			return nil, status.Errorf(codes.InvalidArgument, "extra frozen_frames must be a list of frame names, got %v (%T)", n, n)
-		}
+	for _, name := range names {
 		out.AddFrozenFrameConstraint(motionplan.FrozenFrameConstraint{Frame: name})
 	}
 	return out, nil
@@ -374,7 +388,9 @@ func (ms *builtIn) Move(ctx context.Context, req motion.MoveReq) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	err = ms.execute(ctx, plan.Trajectory(), math.MaxFloat64)
+	// plan has already validated the extra.
+	frozen, _ := frozenFrameNames(req.Extra)
+	err = ms.execute(ctx, plan.Trajectory(), math.MaxFloat64, frozen...)
 	return err == nil, err
 }
 
@@ -767,7 +783,21 @@ func (ms *builtIn) planTeleopMulti(
 	return plan, err
 }
 
-func (ms *builtIn) execute(ctx context.Context, trajectory motionplan.Trajectory, epsilon float64) error {
+// execute runs the trajectory. Frames named in frozen are held by the plan, so they are never
+// commanded: their plan inputs are the start snapshot, which would re-command a frame that was moving.
+func (ms *builtIn) execute(ctx context.Context, trajectory motionplan.Trajectory, epsilon float64, frozen ...string) error {
+	if len(frozen) > 0 {
+		trimmed := make(motionplan.Trajectory, len(trajectory))
+		for i, step := range trajectory {
+			trimmed[i] = make(map[string][]referenceframe.Input, len(step))
+			for name, inputs := range step {
+				if !slices.Contains(frozen, name) {
+					trimmed[i][name] = inputs
+				}
+			}
+		}
+		trajectory = trimmed
+	}
 	// Batch GoToInputs calls if possible; components may want to blend between inputs
 	combinedSteps := []map[string][][]referenceframe.Input{}
 	currStep := map[string][][]referenceframe.Input{}

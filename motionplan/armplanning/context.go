@@ -187,8 +187,9 @@ func newPlanSegmentContext(ctx context.Context, pc *PlanContext, start *referenc
 	movingRobotGeometries, staticRobotGeometries, movingFrameNames := psc.motionChains.geometries(pc.fs, frameSystemGeometries)
 	psc.staticGeomHash = spatialmath.GeometrySetHash(staticRobotGeometries)
 
-	psc.Checker, err = motionplan.NewConstraintChecker(
+	psc.Checker, err = motionplan.NewConstraintCheckerWithObstacleMargin(
 		pc.planOpts.CollisionBufferMM,
+		pc.planOpts.ObstacleMarginMM,
 		pc.request.Constraints,
 		psc.startPoses,
 		goalInWorld,

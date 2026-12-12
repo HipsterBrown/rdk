@@ -14,7 +14,8 @@ import (
 
 // default values for planning options.
 const (
-	defaultCollisionBufferMM = 1.0 // MBM-RESEARCH iteration 6: plan with a 1 mm margin
+	defaultCollisionBufferMM = 1e-8
+	defaultObstacleMarginMM  = 1.0
 
 	// Number of IK solutions that should be generated before stopping.
 	defaultSolutionsToSeed = 100
@@ -71,6 +72,7 @@ func NewBasicPlannerOptions() *PlannerOptions {
 	opt.IterBeforeRand = defaultIterBeforeRand
 
 	opt.CollisionBufferMM = defaultCollisionBufferMM
+	opt.ObstacleMarginMM = defaultObstacleMarginMM
 	opt.RandomSeed = defaultRandomSeed
 
 	opt.MaxCableTwistDegs = motionplan.DefaultMaxCableTwistDegs
@@ -120,9 +122,16 @@ type PlannerOptions struct {
 	// See metrics.go for options
 	ConfigurationDistanceMetric motionplan.SegmentFSMetricType `json:"configuration_distance_metric"`
 
-	// No two geometries that did not start the motion in collision may come within this distance of
-	// one another at any time during a motion.
+	// Geometries that were already within this distance of one another at the start of the motion
+	// are ignored; any other pair must stay at least this far apart (any two geometries,
+	// including self and robot-vs-robot pairs) at all times during a motion.
 	CollisionBufferMM float64 `json:"collision_buffer_mm"`
+
+	// Clearance that must be kept between the moving robot and world obstacles, in mm. Robot-vs-obstacle
+	// pairs are held to max(CollisionBufferMM, ObstacleMarginMM) after the start state; pairs that start
+	// within CollisionBufferMM stay ignored, so the margin never widens the start-state ignore list.
+	// Zero disables the extra margin and reproduces the plain CollisionBufferMM behavior.
+	ObstacleMarginMM float64 `json:"obstacle_margin_mm"`
 
 	// The random seed used by motion algorithms during planning. This parameter guarantees deterministic
 	// outputs for a given set of identical inputs
@@ -169,6 +178,9 @@ func NewPlannerOptionsFromExtra(extra map[string]interface{}) (*PlannerOptions, 
 
 	if opt.CollisionBufferMM <= 0 {
 		return nil, errors.New("collision_buffer_mm has to be positive")
+	}
+	if opt.ObstacleMarginMM < 0 {
+		return nil, errors.New("obstacle_margin_mm cannot be negative")
 	}
 	if opt.CableConstraint && opt.MaxCableTwistDegs <= 0 {
 		return nil, errors.New("max_cable_twist_degs has to be positive")

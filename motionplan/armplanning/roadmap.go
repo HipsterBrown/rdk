@@ -3,6 +3,7 @@ package armplanning
 import (
 	"container/heap"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
@@ -528,17 +529,22 @@ func flatL2(a, b []float64) float64 { return math.Sqrt(flatL2Sq(a, b)) }
 
 // sceneOccupancy returns (cached per scene) the occupancy voxel set of
 // everything the chain can collide with: world obstacles plus the rest of the
-// robot at the query's start configuration, inflated by the collision buffer.
+// robot at the query's start configuration. World obstacles are inflated by
+// max(collision buffer, obstacle margin) and the robot by the collision buffer,
+// matching the clearances the collision constraints enforce, so a swept volume
+// that misses the occupancy is clear under the same margins that validated it.
 func (rm *roadmap) sceneOccupancy(pm *planManager, psc *PlanSegmentContext, sceneKey uint64) map[uint64]struct{} {
 	if v, ok := rm.sceneOcc.Load(sceneKey); ok {
 		return v.(map[uint64]struct{})
 	}
 	occ := map[uint64]struct{}{}
-	inflate := drmVoxelMM/2 + pm.request.PlannerOptions.CollisionBufferMM
+	opts := pm.request.PlannerOptions
+	inflate := drmVoxelMM/2 + opts.CollisionBufferMM
+	obstacleInflate := drmVoxelMM/2 + math.Max(opts.CollisionBufferMM, opts.ObstacleMarginMM)
 	if pm.request.ObstaclesInWorldFrame != nil {
 		for _, g := range pm.request.ObstaclesInWorldFrame.Geometries() {
 			for _, sb := range spatialmath.SphereCover(g) {
-				drmRasterizeSphere(sb.Center, sb.R+inflate, occ)
+				drmRasterizeSphere(sb.Center, sb.R+obstacleInflate, occ)
 			}
 		}
 	}
@@ -586,8 +592,10 @@ func drmOverlaps(occ map[uint64]struct{}, voxels []uint64) bool {
 // transfer is only valid between scenes planned under identical constraints.
 // The salt names the constraint *semantics* generation: verdicts persisted to
 // disk before a semantics change (e.g. the orientation band becoming a
-// geodesic tube) must miss rather than transfer.
-func constraintsFingerprint(c *motionplan.Constraints) uint64 {
+// geodesic tube) must miss rather than transfer. The collision buffer and
+// obstacle margin are part of the fingerprint because a verdict is only valid
+// under the clearances it was checked with.
+func constraintsFingerprint(c *motionplan.Constraints, opts *PlannerOptions) uint64 {
 	data, err := json.Marshal(c)
 	if err != nil {
 		return 0
@@ -595,6 +603,10 @@ func constraintsFingerprint(c *motionplan.Constraints) uint64 {
 	h := fnv.New64a()
 	h.Write([]byte("orient-tube-v1:"))
 	h.Write(data)
+	var margins [16]byte
+	binary.LittleEndian.PutUint64(margins[:8], math.Float64bits(opts.CollisionBufferMM))
+	binary.LittleEndian.PutUint64(margins[8:], math.Float64bits(opts.ObstacleMarginMM))
+	h.Write(margins[:])
 	return h.Sum64()
 }
 
@@ -642,7 +654,7 @@ func (pm *planManager) tryRoadmap(
 	// DRM state for this query: scene occupancy and the constraint
 	// fingerprint under which clean verdicts may transfer.
 	occ := rm.sceneOccupancy(pm, psc, sceneKey)
-	constraintKey := constraintsFingerprint(pm.request.Constraints)
+	constraintKey := constraintsFingerprint(pm.request.Constraints, pm.request.PlannerOptions)
 
 	// Query graph ids: 0..N-1 roadmap, N = start, N+1+i = goal i.
 	n := len(rm.flat)
@@ -855,6 +867,8 @@ func (pm *planManager) roadmapSceneKey(psc *PlanSegmentContext, rm *roadmap) uin
 		}
 	}
 	mix(psc.staticGeomHash)
+	mix(math.Float64bits(pm.request.PlannerOptions.CollisionBufferMM))
+	mix(math.Float64bits(pm.request.PlannerOptions.ObstacleMarginMM))
 	if pm.request.ObstaclesInWorldFrame != nil {
 		for _, g := range pm.request.ObstaclesInWorldFrame.Geometries() {
 			for _, ch := range g.Label() {

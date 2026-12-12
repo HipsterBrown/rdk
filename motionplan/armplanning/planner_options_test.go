@@ -107,3 +107,17 @@ func TestValidatePlanRequestCollisionBuffer(t *testing.T) {
 		test.That(t, req.PlannerOptions.CollisionBufferMM, test.ShouldEqual, 2.0)
 	})
 }
+
+func TestObstacleMarginOption(t *testing.T) {
+	opt, err := NewPlannerOptionsFromExtra(map[string]interface{}{})
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, opt.ObstacleMarginMM, test.ShouldEqual, defaultObstacleMarginMM)
+	test.That(t, opt.CollisionBufferMM, test.ShouldEqual, 1e-8)
+
+	opt, err = NewPlannerOptionsFromExtra(map[string]interface{}{"obstacle_margin_mm": 0})
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, opt.ObstacleMarginMM, test.ShouldEqual, 0.0)
+
+	_, err = NewPlannerOptionsFromExtra(map[string]interface{}{"obstacle_margin_mm": -1})
+	test.That(t, err, test.ShouldNotBeNil)
+}

@@ -1029,3 +1029,123 @@ func TestLinearConstraintsAcceptInPlaceReorientation(t *testing.T) {
 	test.That(t, checkPseudoLinearConstraint("f", plin, from, to, onArc), test.ShouldBeNil)
 	test.That(t, checkPseudoLinearConstraint("f", plin, from, to, offArc), test.ShouldNotBeNil)
 }
+
+// slidingBoxes builds a frame system of two 10 mm cube frames that slide along x. Frame "a" is
+// at x=0 when its input is 0; frame "b" rests 3 mm off a's face when its input is 13.
+func slidingBoxes(t *testing.T) *referenceframe.FrameSystem {
+	t.Helper()
+	fs := referenceframe.NewEmptyFrameSystem("test")
+	for _, name := range []string{"a", "b"} {
+		box, err := spatial.NewBox(spatial.NewZeroPose(), r3.Vector{X: 10, Y: 10, Z: 10}, name)
+		test.That(t, err, test.ShouldBeNil)
+		f, err := referenceframe.NewTranslationalFrameWithGeometry(
+			name, r3.Vector{X: 1}, referenceframe.Limit{Min: -200, Max: 200}, box)
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, fs.AddFrame(f, fs.World()), test.ShouldBeNil)
+	}
+	return fs
+}
+
+func slidingState(a, b float64) *referenceframe.LinearInputs {
+	return referenceframe.FrameSystemInputs{
+		"a": {referenceframe.Input(a)}, "b": {referenceframe.Input(b)},
+	}.ToLinearInputs()
+}
+
+func TestObstacleMargin(t *testing.T) {
+	fs := slidingBoxes(t)
+	// Frame a spans x in [-5, 5]; the obstacle spans [5.5, 15.5], a 0.5 mm gap when a is at 0.
+	obstacle, err := spatial.NewBox(spatial.NewPoseFromPoint(r3.Vector{X: 10.5}), r3.Vector{X: 10, Y: 10, Z: 10}, "obstacle")
+	test.That(t, err, test.ShouldBeNil)
+
+	obstacleConstraint := func(t *testing.T, startA, buffer, margin float64) CollisionConstraintFunc {
+		t.Helper()
+		geoms, err := referenceframe.FrameSystemGeometriesLinearInputs(fs, slidingState(startA, 200))
+		test.That(t, err, test.ShouldBeNil)
+		c, err := CreateAllCollisionConstraintsWithObstacleMargin(
+			fs, geoms["a"].Geometries(), map[string]bool{"a": true}, nil, []spatial.Geometry{obstacle},
+			nil, buffer, margin, nil, logging.NewTestLogger(t),
+		)
+		test.That(t, err, test.ShouldBeNil)
+		return c.Obstacle
+	}
+	check := func(c CollisionConstraintFunc, a float64) error {
+		_, err := c(&StateFS{FS: fs, Configuration: slidingState(a, 200)})
+		return err
+	}
+
+	t.Run("pair within the margin at the start is valid but not ignored", func(t *testing.T) {
+		c := obstacleConstraint(t, 0, defaultCollisionBufferMM, 1.0)
+		test.That(t, check(c, 0), test.ShouldBeNil)
+		test.That(t, check(c, 0.3), test.ShouldBeNil)
+		test.That(t, check(c, 8), test.ShouldNotBeNil)
+	})
+
+	t.Run("a larger buffer overrides the margin", func(t *testing.T) {
+		test.That(t, check(obstacleConstraint(t, -50, 5, 1.0), -2.5), test.ShouldNotBeNil)
+		test.That(t, check(obstacleConstraint(t, -50, 5, 1.0), -6), test.ShouldBeNil)
+	})
+
+	t.Run("margin rejects 0.5 mm clearance, zero margin accepts it", func(t *testing.T) {
+		test.That(t, check(obstacleConstraint(t, -50, defaultCollisionBufferMM, 1.0), 0), test.ShouldNotBeNil)
+		test.That(t, check(obstacleConstraint(t, -50, defaultCollisionBufferMM, 0), 0), test.ShouldBeNil)
+	})
+}
+
+func TestCollisionBufferAppliesToSelfAndRobotPairs(t *testing.T) {
+	fs := slidingBoxes(t)
+	const buffer = 5.0
+
+	t.Run("self", func(t *testing.T) {
+		geoms, err := referenceframe.FrameSystemGeometriesLinearInputs(fs, slidingState(0, 200))
+		test.That(t, err, test.ShouldBeNil)
+		moving := append(geoms["a"].Geometries(), geoms["b"].Geometries()...)
+		c, err := CreateAllCollisionConstraintsWithObstacleMargin(
+			fs, moving, map[string]bool{"a": true, "b": true}, nil, nil, nil,
+			buffer, 1.0, nil, logging.NewTestLogger(t),
+		)
+		test.That(t, err, test.ShouldBeNil)
+		_, err = c.SelfCollision(&StateFS{FS: fs, Configuration: slidingState(0, 13)})
+		test.That(t, err, test.ShouldNotBeNil)
+		_, err = c.SelfCollision(&StateFS{FS: fs, Configuration: slidingState(0, 30)})
+		test.That(t, err, test.ShouldBeNil)
+	})
+
+	t.Run("robot to robot", func(t *testing.T) {
+		geoms, err := referenceframe.FrameSystemGeometriesLinearInputs(fs, slidingState(-100, 13))
+		test.That(t, err, test.ShouldBeNil)
+		c, err := CreateAllCollisionConstraintsWithObstacleMargin(
+			fs, geoms["a"].Geometries(), map[string]bool{"a": true}, geoms["b"].Geometries(), nil, nil,
+			buffer, 1.0, nil, logging.NewTestLogger(t),
+		)
+		test.That(t, err, test.ShouldBeNil)
+		_, err = c.RobotToRobot(&StateFS{FS: fs, Configuration: slidingState(0, 13)})
+		test.That(t, err, test.ShouldNotBeNil)
+	})
+}
+
+func TestSegmentSkipHonorsBuffer(t *testing.T) {
+	fs := slidingBoxes(t)
+	obstacle, err := spatial.NewBox(spatial.NewPoseFromPoint(r3.Vector{X: 10.5}), r3.Vector{X: 10, Y: 10, Z: 10}, "obstacle")
+	test.That(t, err, test.ShouldBeNil)
+	start, end := slidingState(-100, 200), slidingState(0, 200)
+	geoms, err := referenceframe.FrameSystemGeometriesLinearInputs(fs, start)
+	test.That(t, err, test.ShouldBeNil)
+
+	const buffer = 10.0
+	c, err := NewConstraintCheckerWithObstacleMargin(
+		buffer, 0, nil, referenceframe.FrameSystemPoses{}, referenceframe.FrameSystemPoses{}, fs,
+		geoms["a"].Geometries(), nil, map[string]bool{"a": true}, start,
+		referenceframe.NewGeometriesInFrame(referenceframe.World, []spatial.Geometry{obstacle}),
+		logging.NewTestLogger(t), nil,
+	)
+	test.That(t, err, test.ShouldBeNil)
+	c.topoConstraint = func(*StateFS) error { return nil }
+
+	good, err := c.CheckStateConstraintsAcrossSegmentFS(
+		context.Background(), &SegmentFS{StartConfiguration: start, EndConfiguration: end, FS: fs}, 1, true)
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, good, test.ShouldNotBeNil)
+	// a's face is at a+5; the obstacle face is at 5.5, so the gap is 0.5-a and must stay >= buffer.
+	test.That(t, good.EndConfiguration.Get("a")[0], test.ShouldBeLessThanOrEqualTo, 0.5-buffer)
+}

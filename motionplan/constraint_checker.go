@@ -3,6 +3,7 @@ package motionplan
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"sync/atomic"
 
@@ -26,6 +27,12 @@ const (
 
 	defaultCollisionBufferMM = 1e-8
 	defaultMinStepCount      = 2
+
+	// ClearanceSkipCushionMM is the clearance a state must retain beyond the distance travelled
+	// before collision checks may be skipped over it; it absorbs lever-arm overshoot in the
+	// interpolation step bound and keeps skipping out of the near-obstacle zone that smoothing
+	// re-checks at full resolution.
+	ClearanceSkipCushionMM = 5.0
 )
 
 // StateFSConstraint tests whether a given robot configuration is valid
@@ -49,7 +56,9 @@ type ConstraintChecker struct {
 	collisionConstraints CollisionConstraints
 	topoConstraint       StateFSConstraint
 
-	collisionBufferMM float64
+	// skipBufferMM is the largest clearance the collision constraints enforce; the segment
+	// checker widens its skip cushion by it so skipped states cannot violate the buffer.
+	skipBufferMM float64
 
 	logger logging.Logger
 }
@@ -59,13 +68,34 @@ func NewEmptyConstraintChecker(logger logging.Logger) *ConstraintChecker {
 	return &ConstraintChecker{logger: logger}
 }
 
-// NewConstraintChecker - creates a ConstraintChecker with all the params.
+// NewConstraintChecker - creates a ConstraintChecker with all the params and no extra obstacle margin.
 // startPoses and goalPoses must be in the world frame; it returns an error otherwise.
 // When cache is non-nil, the resulting constraint closures use it for
 // temporal-coherence short-circuits (pair hints + per-triangle witnesses).
 // Typically supplied by the planner from planContext.cache; nil disables caching.
 func NewConstraintChecker(
 	collisionBufferMM float64,
+	constraints *Constraints,
+	startPoses, goalPoses referenceframe.FrameSystemPoses,
+	fs *referenceframe.FrameSystem,
+	movingRobotGeometries, staticRobotGeometries []spatialmath.Geometry,
+	movingFrameNames map[string]bool,
+	seedMap *referenceframe.LinearInputs,
+	obstaclesInWorldFrame *referenceframe.GeometriesInFrame,
+	logger logging.Logger,
+	cache *CollisionCache,
+) (*ConstraintChecker, error) {
+	return NewConstraintCheckerWithObstacleMargin(
+		collisionBufferMM, 0, constraints, startPoses, goalPoses, fs, movingRobotGeometries,
+		staticRobotGeometries, movingFrameNames, seedMap, obstaclesInWorldFrame, logger, cache,
+	)
+}
+
+// NewConstraintCheckerWithObstacleMargin is NewConstraintChecker with an obstacle margin:
+// collisionBufferMM applies to every geometry pair, and robot-vs-world-obstacle pairs use
+// max(collisionBufferMM, obstacleMarginMM) after the start state.
+func NewConstraintCheckerWithObstacleMargin(
+	collisionBufferMM, obstacleMarginMM float64,
 	constraints *Constraints,
 	startPoses, goalPoses referenceframe.FrameSystemPoses,
 	fs *referenceframe.FrameSystem,
@@ -88,7 +118,7 @@ func NewConstraintChecker(
 		constraints = &Constraints{}
 	}
 	handler := NewEmptyConstraintChecker(logger)
-	handler.collisionBufferMM = collisionBufferMM
+	handler.skipBufferMM = math.Max(collisionBufferMM, obstacleMarginMM)
 
 	frameSystemGeometries, err := referenceframe.FrameSystemGeometriesLinearInputs(fs, seedMap)
 	if err != nil {
@@ -121,7 +151,7 @@ func NewConstraintChecker(
 	}
 
 	// add collision constraints
-	handler.collisionConstraints, err = CreateAllCollisionConstraints(
+	handler.collisionConstraints, err = CreateAllCollisionConstraintsWithObstacleMargin(
 		fs,
 		movingRobotGeometries,
 		movingFrameNames,
@@ -129,6 +159,7 @@ func NewConstraintChecker(
 		worldGeometries,
 		allowedCollisions,
 		collisionBufferMM,
+		obstacleMarginMM,
 		cache,
 		logger,
 	)
@@ -401,17 +432,11 @@ func (c *ConstraintChecker) CheckStateConstraintsAcrossSegmentFS(
 		// cheap - a single FK pass per state - so evaluate just those on the
 		// skipped states instead of disabling skipping altogether.
 		//
-		// The cushion keeps this sweep's verdicts consistent with the
-		// full-resolution finalization pass (armplanning's
-		// findCloseObstacleWaypoints), which checks every state within
-		// 10x the collision buffer of an obstacle: skipping must never hop
-		// into that near zone, or a path accepted here can be rejected at
-		// finalization and fail an otherwise-solved plan. The interpolation
-		// step count also bounds only frame-origin and joint deltas, not
-		// distal geometry on a lever arm, so the raw clearance skip could
-		// overshoot through a thin obstacle; the cushion absorbs that too.
-		cushion := 5.0 // MBM-RESEARCH iteration 7: fixed 5 mm cushion, no longer 10x the buffer
-		canSkip := int(min(100, math.Floor((closestObstacle-cushion)/resolution)))
+		// The cushion keeps this sweep's skips out of the near-obstacle zone that armplanning's
+		// findCloseObstacleWaypoints re-checks at full resolution, absorbs lever-arm overshoot the
+		// interpolation step bound does not cover, and adds the enforced buffer because
+		// closestObstacle is a raw distance.
+		canSkip := int(min(100, math.Floor((closestObstacle-ClearanceSkipCushionMM-c.skipBufferMM)/resolution)))
 		if canSkip > 0 && c.topoConstraint != nil {
 			for j := i + 1; j <= i+canSkip && j < end; j++ {
 				topoC := &StateFS{FS: ci.FS, Configuration: interpolatedConfigurations[j]}
@@ -444,11 +469,28 @@ func CreateAllCollisionConstraints(
 	cache *CollisionCache,
 	logger logging.Logger,
 ) (CollisionConstraints, error) {
-	var constraints CollisionConstraints
+	return CreateAllCollisionConstraintsWithObstacleMargin(
+		fs, movingRobotGeometries, movingFrameNames, staticRobotGeometries, worldGeometries,
+		allowedCollisions, collisionBufferMM, 0, cache, logger,
+	)
+}
 
-	// MBM-RESEARCH iteration 9: the margin applies to world obstacles only; self and
-	// robot-vs-robot pairs keep the legacy near-zero buffer.
-	const selfAndRobotBufferMM = 1e-8
+// CreateAllCollisionConstraintsWithObstacleMargin is CreateAllCollisionConstraints with an obstacle
+// margin. collisionBufferMM applies to all pairs; the obstacle constraint uses
+// max(collisionBufferMM, obstacleMarginMM). Pairs already within collisionBufferMM at the start
+// state are ignored; the obstacle margin never widens that list.
+func CreateAllCollisionConstraintsWithObstacleMargin(
+	fs *referenceframe.FrameSystem,
+	movingRobotGeometries []spatialmath.Geometry,
+	movingFrameNames map[string]bool,
+	staticRobotGeometries, worldGeometries []spatialmath.Geometry,
+	allowedCollisions []Collision,
+	collisionBufferMM, obstacleMarginMM float64,
+	cache *CollisionCache,
+	logger logging.Logger,
+) (CollisionConstraints, error) {
+	var constraints CollisionConstraints
+	obstacleBufferMM := math.Max(collisionBufferMM, obstacleMarginMM)
 
 	// Each constraint type gets its own pair-hint slot from the cache so the
 	// three hints don't trample each other across constraint invocations.
@@ -465,13 +507,14 @@ func CreateAllCollisionConstraints(
 	coverTable := buildFrameCoverTable(fs, movingFrameNames)
 
 	if len(worldGeometries) > 0 {
-		obstacleConstraintFS, err := NewCollisionConstraintFS(
+		obstacleConstraintFS, err := NewCollisionConstraintFSWithStartBuffer(
 			fs,
 			movingRobotGeometries,
 			movingFrameNames,
 			worldGeometries,
 			allowedCollisions,
 			collisionBufferMM,
+			obstacleBufferMM,
 			false,
 			obstacleHint,
 			cache,
@@ -485,13 +528,14 @@ func CreateAllCollisionConstraints(
 	}
 
 	if len(staticRobotGeometries) > 0 {
-		robotConstraintFS, err := NewCollisionConstraintFS(
+		robotConstraintFS, err := NewCollisionConstraintFSWithStartBuffer(
 			fs,
 			movingRobotGeometries,
 			movingFrameNames,
 			staticRobotGeometries,
 			allowedCollisions,
-			selfAndRobotBufferMM,
+			collisionBufferMM,
+			collisionBufferMM,
 			false,
 			robotHint,
 			cache,
@@ -505,13 +549,14 @@ func CreateAllCollisionConstraints(
 	}
 
 	if len(movingRobotGeometries) > 1 {
-		selfCollisionConstraintFS, err := NewCollisionConstraintFS(
+		selfCollisionConstraintFS, err := NewCollisionConstraintFSWithStartBuffer(
 			fs,
 			movingRobotGeometries,
 			movingFrameNames,
 			movingRobotGeometries,
 			allowedCollisions,
-			selfAndRobotBufferMM,
+			collisionBufferMM,
+			collisionBufferMM,
 			true,
 			selfHint,
 			cache,
@@ -545,13 +590,111 @@ func NewCollisionConstraintFS(
 	coverTable *frameCoverTable,
 	logger logging.Logger,
 ) (CollisionConstraintFunc, error) {
+	return NewCollisionConstraintFSWithStartBuffer(
+		fs, moving, movingFrameNames, static, collisionSpecifications, collisionBufferMM,
+		collisionBufferMM, isSelfCollision, pairHint, cache, coverTable, logger,
+	)
+}
+
+// NewCollisionConstraintFSWithStartBuffer is NewCollisionConstraintFS with a separate start-state
+// buffer: pairs within startBufferMM at the start state are ignored thereafter, and later checks use
+// collisionBufferMM.
+func NewCollisionConstraintFSWithStartBuffer(
+	fs *referenceframe.FrameSystem,
+	moving []spatialmath.Geometry,
+	movingFrameNames map[string]bool,
+	static []spatialmath.Geometry,
+	collisionSpecifications []Collision,
+	startBufferMM, collisionBufferMM float64,
+	isSelfCollision bool,
+	pairHint *atomic.Pointer[[2]string],
+	cache *CollisionCache,
+	coverTable *frameCoverTable,
+	logger logging.Logger,
+) (CollisionConstraintFunc, error) {
 	ignoreCollisions, err := computeInitialCollisionsToIgnore(fs, moving, static,
-		collisionSpecifications, collisionBufferMM, logger)
+		collisionSpecifications, startBufferMM, logger)
 	if err != nil {
 		return nil, err
 	}
 
 	allowed := makeAllowedCollisionsLookup(ignoreCollisions)
+
+	// Pairs closer than collisionBufferMM at the start but not within startBufferMM are not
+	// contacts: they are exempt from the wider check and held to startBufferMM instead, so a
+	// start state inside the margin is valid without freeing the pair to collide.
+	var nearMoving, nearStatic map[string]bool
+	var nearStaticGeoms []spatialmath.Geometry
+	var nearAllowed map[[2]string]bool
+	if !isSelfCollision && startBufferMM < collisionBufferMM {
+		wider, err := computeInitialCollisionsToIgnore(fs, moving, static,
+			collisionSpecifications, collisionBufferMM, logger)
+		if err != nil {
+			return nil, err
+		}
+		movingLabels := map[string]bool{}
+		for _, g := range moving {
+			movingLabels[g.Label()] = true
+		}
+		nearAllowed = maps.Clone(allowed)
+		nearPairs := map[[2]string]bool{}
+		nearMoving, nearStatic = map[string]bool{}, map[string]bool{}
+		for _, c := range wider {
+			if allowed[canonicalPair(c.name1, c.name2)] {
+				continue
+			}
+			m, o := c.name1, c.name2
+			if !movingLabels[m] {
+				m, o = o, m
+			}
+			nearPairs[canonicalPair(m, o)] = true
+			nearMoving[m], nearStatic[o] = true, true
+		}
+		if len(nearPairs) == 0 {
+			nearMoving, nearStatic = nil, nil
+		} else {
+			for m := range nearMoving {
+				for o := range nearStatic {
+					if k := canonicalPair(m, o); !nearPairs[k] {
+						nearAllowed[k] = true
+					}
+				}
+			}
+			for _, g := range static {
+				if nearStatic[g.Label()] {
+					nearStaticGeoms = append(nearStaticGeoms, g)
+				}
+			}
+			allowed = maps.Clone(allowed)
+			for k := range nearPairs {
+				allowed[k] = true
+			}
+		}
+	}
+
+	// checkStatic runs the moving-vs-static check at collisionBufferMM, then re-checks the
+	// start-near pairs at startBufferMM.
+	checkStatic := func(geoms, other []spatialmath.Geometry, otherPre []namedGeom) ([]Collision, float64, error) {
+		collisions, minDist, err := checkCollisionsHinted(
+			geoms, other, otherPre, allowed, collisionBufferMM, false, pairHint, logger,
+		)
+		if err != nil || len(collisions) != 0 || nearMoving == nil {
+			return collisions, minDist, err
+		}
+		var nearGeoms []spatialmath.Geometry
+		for _, g := range geoms {
+			if nearMoving[g.Label()] {
+				nearGeoms = append(nearGeoms, g)
+			}
+		}
+		if len(nearGeoms) == 0 {
+			return collisions, minDist, nil
+		}
+		nearCollisions, nearDist, err := checkCollisionsHinted(
+			nearGeoms, nearStaticGeoms, nil, nearAllowed, startBufferMM, false, nil, logger,
+		)
+		return nearCollisions, math.Min(minDist, nearDist), err
+	}
 
 	// Distance-field fast path for the moving-vs-static product: a voxel SDF
 	// over the static set answers "this moving geometry is at least D away
@@ -618,9 +761,7 @@ func NewCollisionConstraintFS(
 		if err != nil {
 			return 0, err
 		}
-		collisions, minDist, err := checkCollisionsHinted(
-			geoms, static, staticPre, allowed, collisionBufferMM, false, pairHint, logger,
-		)
+		collisions, minDist, err := checkStatic(geoms, static, staticPre)
 		return finish(collisions, math.Min(minDist, sdfMin), err)
 	}
 
@@ -753,9 +894,7 @@ func NewCollisionConstraintFS(
 		if isSelfCollision {
 			staticPreToUse = nil
 		}
-		collisions, minDist, err := checkCollisionsHinted(
-			internalGeoms, staticToCheck, staticPreToUse, allowed, collisionBufferMM, false, pairHint, logger,
-		)
+		collisions, minDist, err := checkStatic(internalGeoms, staticToCheck, staticPreToUse)
 		minDist = math.Min(minDist, sdfMin)
 		if err != nil {
 			return minDist, err

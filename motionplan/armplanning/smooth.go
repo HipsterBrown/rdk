@@ -300,7 +300,8 @@ func findCloseObstacleWaypoints(
 		return nil, false, nil
 	}
 
-	closeThreshold := 0.1 // MBM-RESEARCH iteration 7: the pre-buffer value, no longer 10x the buffer
+	closeThreshold := 0.1
+	cushion := motionplan.ClearanceSkipCushionMM + max(psc.pc.planOpts.CollisionBufferMM, psc.pc.planOpts.ObstacleMarginMM)
 
 	var closeWaypoints []*referenceframe.LinearInputs
 
@@ -325,7 +326,9 @@ func findCloseObstacleWaypoints(
 		// them can be within the close threshold either. Topological
 		// constraints carry no such bound but are cheap; verify them per
 		// skipped state.
-		canSkip := max(0, int(min(100, (closestObstacle-5)/resolution))) // MBM-RESEARCH iteration 5/7: skip cushion 5 mm
+		// Clamped: truncation toward zero would make canSkip negative inside the cushion and
+		// i += canSkip would walk backwards forever.
+		canSkip := max(0, int(min(100, (closestObstacle-cushion)/resolution)))
 		for j := i + 1; j <= i+canSkip && j < len(interpolated)-1; j++ {
 			if err := psc.Checker.CheckStateFSTopoOnly(&motionplan.StateFS{
 				FS:            psc.pc.fs,

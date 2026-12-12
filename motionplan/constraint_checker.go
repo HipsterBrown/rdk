@@ -410,7 +410,7 @@ func (c *ConstraintChecker) CheckStateConstraintsAcrossSegmentFS(
 		// step count also bounds only frame-origin and joint deltas, not
 		// distal geometry on a lever arm, so the raw clearance skip could
 		// overshoot through a thin obstacle; the cushion absorbs that too.
-		cushion := math.Max(0.1, 10*c.collisionBufferMM)
+		cushion := 5.0 // MBM-RESEARCH iteration 7: fixed 5 mm cushion, no longer 10x the buffer
 		canSkip := int(min(100, math.Floor((closestObstacle-cushion)/resolution)))
 		if canSkip > 0 && c.topoConstraint != nil {
 			for j := i + 1; j <= i+canSkip && j < end; j++ {
@@ -445,6 +445,10 @@ func CreateAllCollisionConstraints(
 	logger logging.Logger,
 ) (CollisionConstraints, error) {
 	var constraints CollisionConstraints
+
+	// MBM-RESEARCH iteration 9: the margin applies to world obstacles only; self and
+	// robot-vs-robot pairs keep the legacy near-zero buffer.
+	const selfAndRobotBufferMM = 1e-8
 
 	// Each constraint type gets its own pair-hint slot from the cache so the
 	// three hints don't trample each other across constraint invocations.
@@ -487,7 +491,7 @@ func CreateAllCollisionConstraints(
 			movingFrameNames,
 			staticRobotGeometries,
 			allowedCollisions,
-			collisionBufferMM,
+			selfAndRobotBufferMM,
 			false,
 			robotHint,
 			cache,
@@ -507,7 +511,7 @@ func CreateAllCollisionConstraints(
 			movingFrameNames,
 			movingRobotGeometries,
 			allowedCollisions,
-			collisionBufferMM,
+			selfAndRobotBufferMM,
 			true,
 			selfHint,
 			cache,

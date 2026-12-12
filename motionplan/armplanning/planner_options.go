@@ -14,7 +14,7 @@ import (
 
 // default values for planning options.
 const (
-	defaultCollisionBufferMM = 1e-8
+	defaultCollisionBufferMM = 1.0 // MBM-RESEARCH iteration 6: plan with a 1 mm margin
 
 	// Number of IK solutions that should be generated before stopping.
 	defaultSolutionsToSeed = 100
